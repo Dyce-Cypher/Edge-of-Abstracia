@@ -9,10 +9,13 @@
 <body>
   <div id="camera-vignette" aria-hidden="true"></div>
   <div id="boundary-grain" aria-hidden="true"></div>
+  <div id="special-whiteout" aria-hidden="true"></div>
+  <div id="world-intro-fade" aria-hidden="true"></div>
+  <audio id="background-audio" src="./Assets/background.mp3" loop preload="auto"></audio>
   <div id="hud">
     <pre id="debug-readout" hidden></pre>
-    <div class="help">
-      WASD MOVE / SPACE JUMP / SHIFT FLY / CTRL DOWN / C FREE CAM / WHEEL ZOOM / CLICK + MOUSE ORBIT / ` DEBUG
+    <div id="gameplay-help" class="help">
+    WASD FLY / SHIFT BRAKE / SPACE UP OR JUMP / CTRL DOWN / C FREE CAM / WHEEL ZOOM / CLICK + MOUSE ORBIT / ` DEBUG
     </div>
   </div>
 
@@ -49,10 +52,14 @@
       AUTONOMOUS_RECENTER_DISTANCE,
       AUTONOMOUS_TRAIL_POINTS,
       AUTONOMOUS_TRAIL_TICK,
+      BACKGROUND_AUDIO_LINGER_VOLUME,
+      BACKGROUND_AUDIO_VOLUME,
+      BRAKE_DRAG,
+      RARE_ARTIFACT_MAX_APPROACH_SPEED,
       CHUNK_SIZE,
       FIRST_PERSON_CAMERA_DISTANCE,
       FLIGHT_ACCELERATION,
-      FLIGHT_DRAG,
+      FLIGHT_STEERING_ACCELERATION,
       FLIGHT_MAX_SPEED,
       FOG_RENDER_MARGIN,
       GRAVITY_ORIENTATION_RESPONSE,
@@ -60,6 +67,7 @@
       GROUND_FRICTION,
       GROUND_MAX_SPEED,
       ISLAND_GRAVITY_ACCELERATION,
+      ISLAND_SEPARATION_BUBBLE_DIAMETER,
       ISLAND_STREAM_BOUND_RADIUS,
       ISLAND_VIEW_DISTANCE,
       ISLAND_VIEW_HALF_ANGLE_FIRST_PERSON,
@@ -69,6 +77,9 @@
       OBJECT_SPAWN_MIN_DISTANCE,
       PLAY_AREA_SCALE,
       SHAPE_FADE_DELAY,
+      SHAPE_AUDIO_HEARING_RADIUS,
+      SHAPE_AUDIO_LINGER_RADIUS,
+      SHAPE_AUDIO_LINGER_DURATION,
       SHAPE_MAX_SIZE,
       SHAPE_MIN_SIZE,
       SHAPE_OPACITY,
@@ -189,7 +200,6 @@
         focusRadius: { value: .31 },
         blurStrength: { value: 6.0 },
         edgeStrength: { value: .3 },
-        boundaryDesaturate: { value: 0 }
       },
       vertexShader: `
         varying vec2 vUv;
@@ -204,7 +214,6 @@
         uniform float focusRadius;
         uniform float blurStrength;
         uniform float edgeStrength;
-        uniform float boundaryDesaturate;
         varying vec2 vUv;
 
         void main() {
@@ -229,8 +238,6 @@
 
           float vignette = smoothstep(.46, .84, radius) * edgeStrength;
           color.rgb *= 1.0 - vignette;
-          float luminance = dot(color.rgb, vec3(.299, .587, .114));
-          color.rgb = mix(color.rgb, vec3(luminance), boundaryDesaturate);
           gl_FragColor = color;
         }
       `
@@ -370,7 +377,7 @@
       geometry.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
       geometry.setAttribute('aPrimary', new THREE.BufferAttribute(primaryChannels, 1));
       const material = new THREE.ShaderMaterial({
-        uniforms: { uTime: { value: 0 }, uBlurEnabled: { value: 0 } },
+        uniforms: { uTime: { value: 0 }, uBlurEnabled: { value: 0 }, uStationary: { value: 0 } },
         vertexColors: true,
         transparent: true,
         depthTest: true,
@@ -385,6 +392,7 @@
           varying float vFlicker;
           uniform float uTime;
           uniform float uBlurEnabled;
+          uniform float uStationary;
           void main() {
             vec3 rgbColor = aPrimary < .5
               ? vec3(1.0, 0.0, 0.0)
@@ -396,6 +404,10 @@
             // Keep the same time-based pulse in both sharp and GBlur modes;
             // the blurred halo also receives this exact flicker signal.
             float flicker = .46 + .54 * (.5 + .5 * sin(uTime * (1.1 + aSize * .65) + aPhase));
+            if (uStationary > .5 && fract(aPhase * 1.73) > .38) {
+              float pulse = sin(uTime * (0.8 + fract(aPhase * 2.13) * 1.7) + aPhase * 11.0);
+              flicker *= smoothstep(-.12, .16, pulse);
+            }
             vFlicker = flicker;
             float starScale = mix(180.0, 620.0, uBlurEnabled);
             float minimumSize = mix(1.0, 7.0, uBlurEnabled);
@@ -783,6 +795,7 @@
       const playerIslandKey = player.gravitationalIsland?.parent?.userData?.key;
       for (let x = cx - streamRange; x <= cx + streamRange; x++) {
         for (let z = cz - streamRange; z <= cz + streamRange; z++) {
+          if (Math.abs(x * CHUNK_SIZE) > WORLD_REBASE_LIMIT || Math.abs(z * CHUNK_SIZE) > WORLD_REBASE_LIMIT) continue;
           const key = `${x},${z}`;
           const group = chunks.get(key);
           const visible = group
@@ -803,7 +816,7 @@
     // FUNCTION: resolveIslandOverlap — separates newly generated islands to prevent fused fields and geometry.
     function resolveIslandOverlap(group, collider) {
       const info = collider.userData.collider;
-      for (let attempt = 0; attempt < 16; attempt++) {
+      for (let attempt = 0; attempt < 64; attempt++) {
         collider.updateMatrixWorld(true);
         islandCenterA.set(0, info.topY, 0).applyMatrix4(collider.matrixWorld);
         let adjusted = false;
@@ -814,7 +827,10 @@
           otherCollider.updateMatrixWorld(true);
           islandCenterB.set(0, otherInfo.topY, 0).applyMatrix4(otherCollider.matrixWorld);
           const distance = islandCenterA.distanceTo(islandCenterB);
-          const requiredDistance = info.solidRadius + otherInfo.solidRadius;
+          const requiredDistance = Math.max(
+            info.solidRadius + otherInfo.solidRadius,
+            ISLAND_SEPARATION_BUBBLE_DIAMETER
+          );
           if (distance >= requiredDistance) continue;
           const verticalDirection = islandCenterA.y >= islandCenterB.y ? 1 : -1;
           group.position.y += verticalDirection * (requiredDistance - distance + 4);
@@ -862,6 +878,7 @@
       const streamRange = Math.ceil((ISLAND_VIEW_DISTANCE + SHAPE_STREAM_BOUND_RADIUS) / CHUNK_SIZE) + 1;
       for (let x = cx - streamRange; x <= cx + streamRange; x++) {
         for (let z = cz - streamRange; z <= cz + streamRange; z++) {
+          if (Math.abs(x * CHUNK_SIZE) > WORLD_REBASE_LIMIT || Math.abs(z * CHUNK_SIZE) > WORLD_REBASE_LIMIT) continue;
           const key = `${x},${z}`;
           // Shape chunks cover the same vertical range used by their seeded
           // positions. Admit them only when that conservative chunk bound
@@ -902,6 +919,10 @@
         group.visible = streamBoundsCenter.distanceTo(camera.position) - renderRadius <= fogDistance;
       }
       for (const object of objects) {
+        if (object.userData.specialArtifact) {
+          object.visible = true;
+          continue;
+        }
         const info = object.userData.collider;
         let renderRadius = object.userData.renderRadius ?? info?.radius ?? 2;
         if (object.geometry?.boundingSphere) {
@@ -920,7 +941,7 @@
         const gravityActive = player.gravitationalIsland === group.userData.islandCollider;
         group.userData.gravityGlowFade = gravityActive
           ? Math.min(1, group.userData.gravityGlowFade + dt / 8)
-          : 0;
+          : Math.max(0, group.userData.gravityGlowFade - dt / 2.2);
         group.userData.glowFade = islandGlowEnabled
           ? Math.min(1, group.userData.glowFade + dt / 1.4)
           : Math.max(0, group.userData.glowFade - dt / .8);
@@ -1097,6 +1118,11 @@
     scene.add(afterimageGroup);
     let afterimageTick = 0;
     let afterimageCursor = 0;
+    let specialArtifactSpawned = false;
+    let specialArtifactEnding = false;
+    const specialWhiteout = document.querySelector('#special-whiteout');
+    const specialEndingCameraPosition = new THREE.Vector3();
+    const specialEndingCameraQuaternion = new THREE.Quaternion();
 
     // FUNCTION: spawnAfterimage — places one stationary marble afterimage behind the player.
     function spawnAfterimage(speed) {
@@ -1114,7 +1140,7 @@
     }
 
     // FUNCTION: updateFlightTrail — ticks, fades, and counts speed-gated player afterimages.
-    function updateFlightTrail(dt, flightMode) {
+    function updateFlightTrail(dt, flightMode, preserveTrail = false) {
       const speed = player.velocity.length();
       // Continue recording the trail through a vertical world rebase so the
       // afterimage sequence does not break at the streaming boundary.
@@ -1126,7 +1152,7 @@
           spawnAfterimage(speed);
           afterimageTick -= AFTERIMAGE_TICK;
         }
-      } else {
+      } else if (!preserveTrail) {
         afterimageTick = 0;
       }
       let activeCount = 0;
@@ -1171,6 +1197,171 @@
     const spawnFrameQuaternion = new THREE.Quaternion();
     const cameraVignette = document.querySelector('#camera-vignette');
     const boundaryGrain = document.querySelector('#boundary-grain');
+    const backgroundAudio = document.querySelector('#background-audio');
+    backgroundAudio.volume = BACKGROUND_AUDIO_VOLUME;
+    let backgroundAudioStarted = false;
+    const shapeSongFiles = {
+      box: './Assets/variation%202.mp3',
+      sphere: './Assets/variation%203.mp3',
+      cylinder: './Assets/variation%204.mp3',
+      tetrahedron: './Assets/variation%205.mp3',
+      octahedron: './Assets/variation%206.mp3',
+      icosahedron: './Assets/variation%207.wav',
+      dodecahedron: './Assets/variation%208.wav',
+      special: './Assets/rare%20shape.mp3'
+    };
+    let shapeAudioContext = null;
+    let shapeAudioMaster = null;
+    let shapeAudioReverb = null;
+    let shapeAudioBuffers = new Map();
+    const shapeAudioVoices = new Map();
+    let shapeAudioLoadStarted = false;
+
+    function createShapeReverbImpulse(context) {
+      const duration = 3.2;
+      const decay = 2.6;
+      const impulse = context.createBuffer(2, context.sampleRate * duration, context.sampleRate);
+      for (let channel = 0; channel < impulse.numberOfChannels; channel++) {
+        const data = impulse.getChannelData(channel);
+        for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / data.length, decay);
+      }
+      return impulse;
+    }
+
+    async function loadShapeSongs() {
+      if (shapeAudioLoadStarted || !shapeAudioContext) return;
+      shapeAudioLoadStarted = true;
+      await Promise.all(Object.entries(shapeSongFiles).map(async ([variant, file]) => {
+        try {
+          const response = await fetch(file);
+          if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+          shapeAudioBuffers.set(variant, await shapeAudioContext.decodeAudioData(await response.arrayBuffer()));
+        } catch (error) {
+          console.warn(`Shape song unavailable for ${variant}: ${file}`, error);
+        }
+      }));
+    }
+
+    function startShapeAudio() {
+      if (!shapeAudioContext) {
+        shapeAudioContext = new AudioContext();
+        shapeAudioMaster = shapeAudioContext.createGain();
+        shapeAudioMaster.gain.value = .58;
+        shapeAudioReverb = shapeAudioContext.createConvolver();
+        shapeAudioReverb.buffer = createShapeReverbImpulse(shapeAudioContext);
+        shapeAudioReverb.connect(shapeAudioMaster);
+        shapeAudioMaster.connect(shapeAudioContext.destination);
+        loadShapeSongs();
+      }
+      if (shapeAudioContext.state === 'suspended') shapeAudioContext.resume();
+    }
+
+    function stopShapeVoice(object, immediate = false) {
+      const voice = shapeAudioVoices.get(object);
+      if (!voice) return;
+      const now = shapeAudioContext.currentTime;
+      voice.gain.gain.cancelScheduledValues(now);
+      voice.gain.gain.setTargetAtTime(0, now, immediate ? .01 : .25);
+      setTimeout(() => {
+        try { voice.source.stop(); } catch {}
+        shapeAudioVoices.delete(object);
+      }, immediate ? 30 : 900);
+    }
+
+    function updateShapeAudio(dt) {
+      if (!shapeAudioContext || shapeAudioContext.state !== 'running') return;
+      if (player.gravitationalIsland) {
+        for (const object of shapeAudioVoices.keys()) stopShapeVoice(object, true);
+        backgroundAudio.volume += (BACKGROUND_AUDIO_VOLUME - backgroundAudio.volume) * Math.min(1, dt * 4);
+        return;
+      }
+      for (const object of objects) {
+        const info = object.userData.collider;
+        if (info?.type !== 'shape' || !object.userData.audioEnabled || info.enabled === false) continue;
+        if (object.userData.specialArtifact) {
+          object.userData.audioLingerTime = 0;
+          continue;
+        }
+        const distance = object.position.distanceTo(player.position);
+        object.userData.audioLingerTime = distance <= SHAPE_AUDIO_LINGER_RADIUS
+          ? Math.min(SHAPE_AUDIO_LINGER_DURATION, (object.userData.audioLingerTime || 0) + dt)
+          : 0;
+      }
+      const audible = objects
+        .filter(object => {
+          const info = object.userData.collider;
+          return info?.type === 'shape' && object.userData.audioEnabled && (info.enabled !== false || object.userData.audioCollapsing) && (!object.userData.fading || object.userData.audioCollapsing);
+        })
+        .map(object => ({ object, distance: object.position.distanceTo(player.position) }))
+        .filter(entry => entry.distance <= SHAPE_AUDIO_HEARING_RADIUS)
+        .sort((a, b) => a.distance - b.distance)
+        .slice(0, 8);
+      const audibleObjects = new Set(audible.map(entry => entry.object));
+      for (const object of shapeAudioVoices.keys()) if (!audibleObjects.has(object)) stopShapeVoice(object);
+      for (const { object, distance } of audible) {
+        const userData = object.userData;
+        let voice = shapeAudioVoices.get(object);
+        const buffer = shapeAudioBuffers.get(userData.audioVariant);
+        if (!buffer) continue;
+        if (!voice) {
+          const source = shapeAudioContext.createBufferSource();
+          const gain = shapeAudioContext.createGain();
+          const reverbSend = shapeAudioContext.createGain();
+          gain.gain.value = 0;
+          source.buffer = buffer;
+          source.loop = true;
+          source.connect(gain).connect(shapeAudioMaster);
+          gain.connect(reverbSend).connect(shapeAudioReverb);
+          source.start();
+          voice = { source, gain, reverbSend };
+          shapeAudioVoices.set(object, voice);
+        }
+        const now = shapeAudioContext.currentTime;
+        const proximity = THREE.MathUtils.clamp(1 - distance / SHAPE_AUDIO_HEARING_RADIUS, 0, 1);
+        const lingered = !userData.specialArtifact && userData.audioLingerTime >= SHAPE_AUDIO_LINGER_DURATION;
+        voice.gain.gain.setTargetAtTime(proximity * .3, now, 5);
+        voice.reverbSend.gain.setTargetAtTime(lingered ? 0 : proximity * userData.audioReverb * 1.3, now, .18);
+        voice.source.playbackRate.setTargetAtTime(lingered ? 1 : userData.audioRate, now, .2);
+        voice.source.detune.setTargetAtTime(lingered ? 0 : (userData.audioPitch - 1) * 1200, now, .2);
+      }
+      const lingeredShape = audible.some(({ object }) => !object.userData.specialArtifact && object.userData.audioLingerTime >= SHAPE_AUDIO_LINGER_DURATION);
+      const targetBackgroundVolume = lingeredShape ? BACKGROUND_AUDIO_LINGER_VOLUME : BACKGROUND_AUDIO_VOLUME;
+      backgroundAudio.volume += (targetBackgroundVolume - backgroundAudio.volume) * Math.min(1, .08);
+    }
+
+    function collapseShapeAudio(object) {
+      if (object.userData.audioCollapsing) return;
+      const voice = shapeAudioVoices.get(object);
+      if (!voice || !shapeAudioContext) return;
+      object.userData.audioCollapsing = true;
+      const duration = 2.5;
+      const start = performance.now();
+      const originalRate = voice.source.playbackRate.value;
+      const collapseStep = nowMs => {
+        const progress = Math.min(1, (nowMs - start) / (duration * 1000));
+        const remaining = Math.max(.01, 1 - progress);
+        const now = shapeAudioContext.currentTime;
+        voice.source.playbackRate.setValueAtTime(Math.max(.01, originalRate * remaining), now);
+        if (progress < 1) requestAnimationFrame(collapseStep);
+        else {
+          try { voice.source.stop(); } catch {}
+          shapeAudioVoices.delete(object);
+          object.userData.audioCollapsing = false;
+        }
+      };
+      requestAnimationFrame(collapseStep);
+    }
+
+    function startBackgroundAudio() {
+      if (backgroundAudioStarted) return;
+      startShapeAudio();
+      const playback = backgroundAudio.play();
+      if (playback) playback.then(() => { backgroundAudioStarted = true; }).catch(() => {});
+    }
+    addEventListener('pointerdown', startBackgroundAudio);
+    addEventListener('keydown', startBackgroundAudio);
+    const gameplayHelp = document.querySelector('#gameplay-help');
+    setTimeout(() => gameplayHelp.classList.add('hidden'), 10000);
     let debug;
 
     const keys = new Set();
@@ -1196,10 +1387,7 @@
       marble,
       colliders,
       chunks,
-      afterimagePool,
       viewDistance: ISLAND_VIEW_DISTANCE,
-      streamBound: ISLAND_STREAM_BOUND_RADIUS,
-      afterimagePoolSize: AFTERIMAGE_POOL_SIZE,
       viewConeEdges: [
         [0, 1], [1, 2], [2, 3], [3, 0],
         [4, 5], [5, 6], [6, 7], [7, 4],
@@ -1257,7 +1445,7 @@
     // CALLBACK: wheel zoom — changes third-person distance and first-person threshold.
     renderer.domElement.addEventListener('wheel', event => {
       event.preventDefault();
-      cameraDistance = THREE.MathUtils.clamp(cameraDistance + event.deltaY * .12, .05, 200);
+      cameraDistance = THREE.MathUtils.clamp(cameraDistance + event.deltaY * .12, .05, 500);
     }, { passive: false });
     // CALLBACK: mouse move — rotates the active orbit or free-camera orientation.
     document.addEventListener('mousemove', event => {
@@ -1373,16 +1561,27 @@
     }
 
     // FUNCTION: spawnRandomShape — creates a varied shape, material, transform, and matching collider.
-    function spawnRandomShape(position = null, randomSource = Math.random, chunkKey = null) {
+    function spawnRandomShape(position = null, randomSource = Math.random, chunkKey = null, forceSpecial = false) {
       const random = randomSource;
       const distance = OBJECT_SPAWN_MIN_DISTANCE + random() * (OBJECT_SPAWN_MAX_DISTANCE - OBJECT_SPAWN_MIN_DISTANCE);
       const size = THREE.MathUtils.lerp(SHAPE_MIN_SIZE, SHAPE_MAX_SIZE, random());
-      const color = new THREE.Color().setHSL(random(), .58 + random() * .3, .38 + random() * .2);
-      const wireframe = random() < .38;
+      const isSpecialArtifact = forceSpecial || (!specialArtifactSpawned && random() < .008);
+      if (isSpecialArtifact) specialArtifactSpawned = true;
+      const color = isSpecialArtifact
+        ? new THREE.Color(0xffffff)
+        : new THREE.Color().setHSL(random(), .58 + random() * .3, .38 + random() * .2);
+      const colorHsl = { h: 0, s: isSpecialArtifact ? 0 : .75, l: isSpecialArtifact ? 1 : .5 };
+      color.getHSL(colorHsl);
+      const wireframe = isSpecialArtifact || random() < .38;
       const choice = Math.floor(random() * 7);
       let geometry;
       let collision;
-      if (choice === 0) {
+      if (isSpecialArtifact) {
+        // Keep the rare artifact on a built-in Three.js polyhedron so the
+        // experience does not depend on an unavailable addon geometry module.
+        geometry = new THREE.DodecahedronGeometry(size * 3, 1);
+        collision = { shape: 'special', radius: size * 3 };
+      } else if (choice === 0) {
         const halfExtents = [size * (0.7 + random() * .7), size * (0.6 + random() * .8), size * (0.7 + random() * .7)];
         geometry = new THREE.BoxGeometry(halfExtents[0] * 2, halfExtents[1] * 2, halfExtents[2] * 2);
         collision = { shape: 'box', halfExtents };
@@ -1408,31 +1607,85 @@
         collision = { shape: 'dodecahedron', radius: size };
       }
       geometry.computeBoundingSphere();
-      const material = new THREE.MeshBasicMaterial({ color, wireframe, transparent: true, opacity: SHAPE_OPACITY, depthWrite: false });
+      const material = new THREE.MeshBasicMaterial({ color, wireframe, transparent: true, opacity: isSpecialArtifact ? 1 : SHAPE_OPACITY, depthWrite: false, fog: !isSpecialArtifact });
       const shape = new THREE.Mesh(geometry, material);
+      if (isSpecialArtifact) {
+        shape.userData.specialArtifact = true;
+        const artifactLight = new THREE.PointLight(0xffffff, 12, 220, 2);
+        artifactLight.position.set(0, 0, 0);
+        shape.add(artifactLight);
+        const artifactHalo = new THREE.Group();
+        const haloMaterial = new THREE.MeshBasicMaterial({
+          color: 0xffffff,
+          transparent: true,
+          opacity: 0,
+          depthWrite: false,
+          depthTest: false,
+          blending: THREE.AdditiveBlending
+        });
+        const haloRing = new THREE.Mesh(new THREE.TorusGeometry(size * 2.5, .16, 8, 48), haloMaterial);
+        const haloRingCross = new THREE.Mesh(new THREE.TorusGeometry(size * 2.5, .16, 8, 48), haloMaterial.clone());
+        haloRingCross.rotation.x = Math.PI * .5;
+        const haloGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+          map: softGlowTexture,
+          color: 0xffffff,
+          transparent: true,
+          opacity: .9,
+          depthWrite: false,
+          depthTest: false,
+          blending: THREE.AdditiveBlending
+        }));
+        haloGlow.scale.setScalar(size * 8);
+        artifactHalo.add(haloRing, haloRingCross, haloGlow);
+        artifactHalo.userData.baseScale = 1;
+        shape.add(artifactHalo);
+        shape.userData.specialArtifactHalo = artifactHalo;
+      }
       if (position) shape.position.copy(position);
       else {
         const angle = random() * TAU;
         shape.position.set(player.position.x + Math.cos(angle) * distance, player.position.y + (random() - .5) * 90, player.position.z + Math.sin(angle) * distance);
       }
       shape.rotation.set(random() * TAU, random() * TAU, random() * TAU);
-      shape.frustumCulled = true;
+      shape.frustumCulled = !isSpecialArtifact;
       shape.renderOrder = 2;
       shape.userData.spin = .2 + random() * 1.2;
       shape.userData.bob = random() * TAU;
       shape.userData.baseY = shape.position.y;
       shape.userData.dynamic = true;
       shape.userData.shapeChunkKey = chunkKey;
-      shape.userData.baseOpacity = SHAPE_OPACITY;
+      shape.userData.audioVariant = isSpecialArtifact
+        ? 'special'
+        : ['box', 'sphere', 'cylinder', 'tetrahedron', 'octahedron', 'icosahedron', 'dodecahedron'][choice];
+      // Saturation controls pitch, hue controls playback speed, and lightness
+      // controls the amount of generated reverb sent to the room impulse.
+      shape.userData.audioPitch = .72 + colorHsl.s * .66;
+      shape.userData.audioRate = .72 + colorHsl.h * .72;
+      shape.userData.audioReverb = THREE.MathUtils.clamp(colorHsl.l, .08, .95);
+      shape.userData.audioEnabled = !wireframe || isSpecialArtifact;
+      shape.userData.baseOpacity = isSpecialArtifact ? 1 : SHAPE_OPACITY;
       shape.userData.renderRadius = geometry.boundingSphere.radius;
       shape.userData.velocity = new THREE.Vector3();
       shape.userData.rebounded = false;
-      shape.userData.ttl = chunkKey ? Infinity : 28 + random() * 22;
+      shape.userData.ttl = chunkKey || isSpecialArtifact ? Infinity : 28 + random() * 22;
       scene.add(shape);
       objects.push(shape);
-      addCollider(shape, 'shape', { ...collision, wireframe, dynamic: true });
+      addCollider(shape, 'shape', { ...collision, wireframe, dynamic: true, specialArtifact: isSpecialArtifact });
       return shape;
     }
+
+    // The artifact is guaranteed once per page session, at one random point
+    // inside the configured X/Y/Z play space rather than inside a streamed chunk.
+    spawnRandomShape(
+      new THREE.Vector3(
+        (Math.random() * 2 - 1) * WORLD_REBASE_LIMIT,
+        WORLD_BOTTOM + WORLD_SPAWN_MARGIN + Math.random() * (WORLD_TOP - WORLD_BOTTOM - WORLD_SPAWN_MARGIN * 2),
+        (Math.random() * 2 - 1) * WORLD_REBASE_LIMIT
+      ),
+      Math.random,
+      null,
+      true
+    );
 
     // FUNCTION: removeDynamicObject — removes and disposes a fading shape or drifter.
     function removeDynamicObject(object) {
@@ -1537,7 +1790,6 @@
     let boundaryEffectStrength = 0;
     let boundaryVisualStrength = 0;
     let teleportGrainStrength = 0;
-    let teleportDesaturationStrength = 0;
     // FUNCTION: triggerTeleportGrain — fills the boundary grain overlay during a world reset.
     function triggerTeleportGrain() {
       teleportGrainStrength = 1;
@@ -1546,9 +1798,9 @@
       requestAnimationFrame(() => { boundaryGrain.style.transition = 'opacity .25s ease'; });
     }
 
-    // FUNCTION: updateBoundaryEffects — fades boundary desaturation and grain after world-boundary proximity.
+    // FUNCTION: updateBoundaryEffects — fades boundary grain after world-boundary proximity.
     function updateBoundaryEffects(dt) {
-      const boundaryDistance = Math.abs(player.position.y);
+      const boundaryDistance = Math.max(Math.abs(player.position.x), Math.abs(player.position.y), Math.abs(player.position.z));
       const proximity = THREE.MathUtils.clamp(
         (boundaryDistance - (WORLD_REBASE_LIMIT - WORLD_BOUNDARY_ZONE)) / WORLD_BOUNDARY_ZONE,
         0,
@@ -1557,48 +1809,50 @@
       boundaryEffectStrength = Math.max(proximity, boundaryEffectStrength - dt * 5.5);
       boundaryVisualStrength += (boundaryEffectStrength - boundaryVisualStrength) * (1 - Math.exp(-dt * 5.5));
       teleportGrainStrength = Math.max(0, teleportGrainStrength - dt * 5.5);
-      teleportDesaturationStrength += (teleportGrainStrength - teleportDesaturationStrength) * (1 - Math.exp(-dt * 5.5));
-      focusRangePass.uniforms.boundaryDesaturate.value = Math.max(boundaryVisualStrength * .82, teleportDesaturationStrength * .45);
       boundaryGrain.style.opacity = Math.max(boundaryVisualStrength * .32, teleportGrainStrength).toFixed(3);
     }
 
-    // FUNCTION: rebaseVerticalWorld — shifts the vertical world when the player reaches reset limits.
-    function rebaseVerticalWorld() {
+    // FUNCTION: rebaseWorld — shifts the world back to the origin on any axis at the reset limit.
+    function rebaseWorld() {
       const rebaseLimit = WORLD_REBASE_LIMIT;
-      let shift = 0;
+      const shift = new THREE.Vector3(
+        Math.abs(player.position.x) > rebaseLimit ? player.position.x : 0,
+        Math.abs(player.position.y) > rebaseLimit ? player.position.y : 0,
+        Math.abs(player.position.z) > rebaseLimit ? player.position.z : 0
+      );
+      const distanceFromOrigin = Math.max(Math.abs(player.position.x), Math.abs(player.position.y), Math.abs(player.position.z));
       const proximity = THREE.MathUtils.clamp(
-        (Math.abs(player.position.y) - (rebaseLimit - WORLD_BOUNDARY_ZONE)) / WORLD_BOUNDARY_ZONE,
+        (distanceFromOrigin - (rebaseLimit - WORLD_BOUNDARY_ZONE)) / WORLD_BOUNDARY_ZONE,
         0,
         1
       );
       boundaryEffectStrength = Math.max(boundaryEffectStrength, proximity);
-      if (player.position.y > rebaseLimit || player.position.y < -rebaseLimit) shift = player.position.y;
-      if (Math.abs(shift) < .001) return;
+      if (shift.lengthSq() < .000001) return;
       triggerTeleportGrain();
 
-      player.position.y -= shift;
-      spawnPosition.y -= shift;
-      camera.position.y -= shift;
-      cameraTarget.y -= shift;
-      cameraDesired.y -= shift;
-      cameraSafe.y -= shift;
-      freeCameraPosition.y -= shift;
+      player.position.sub(shift);
+      spawnPosition.sub(shift);
+      camera.position.sub(shift);
+      cameraTarget.sub(shift);
+      cameraDesired.sub(shift);
+      cameraSafe.sub(shift);
+      freeCameraPosition.sub(shift);
       // Afterimages store world coordinates inside a zero-offset group. Move
       // the children with the world so new afterimages remain aligned after
       // the vertical rebase instead of inheriting a stale group offset.
-      for (const sphere of afterimagePool) sphere.position.y -= shift;
+      for (const sphere of afterimagePool) sphere.position.sub(shift);
       for (const marbleState of autonomousMarbles) {
-        marbleState.position.y -= shift;
-        marbleState.invisibleMarble.position.y -= shift;
-        for (const point of marbleState.trailPoints) point.y -= shift;
+        marbleState.position.sub(shift);
+        marbleState.invisibleMarble.position.sub(shift);
+        for (const point of marbleState.trailPoints) point.sub(shift);
       }
 
       for (const child of scene.children) {
         if (child === marble || debug.isDebugObject(child) || child === afterimageGroup || child === autonomousField) continue;
-        child.position.y -= shift;
+        child.position.sub(shift);
       }
       for (const object of objects) {
-        if (object.parent === scene && Number.isFinite(object.userData.baseY)) object.userData.baseY -= shift;
+        if (object.parent === scene && Number.isFinite(object.userData.baseY)) object.userData.baseY -= shift.y;
       }
     }
 
@@ -1669,7 +1923,7 @@
     function resolveShapeCollision(collider, info, world) {
       let overlap = 0;
       let normal = collisionNormal;
-      if (info.shape === 'sphere' || info.shape === 'tetrahedron' || info.shape === 'octahedron' || info.shape === 'icosahedron' || info.shape === 'dodecahedron') {
+      if (info.shape === 'sphere' || info.shape === 'tetrahedron' || info.shape === 'octahedron' || info.shape === 'icosahedron' || info.shape === 'dodecahedron' || info.shape === 'special') {
         collisionDelta.set(player.position.x - world.x, player.position.y - world.y, player.position.z - world.z);
         const distance = collisionDelta.length();
         const radius = info.radius + player.radius;
@@ -1710,6 +1964,26 @@
       if (impact < 0) player.velocity.addScaledVector(normal, -impact * 1.35);
       player.velocity.multiplyScalar(.99);
       return true;
+    }
+
+    // FUNCTION: triggerSpecialArtifactEnding — locks control and fades the scene to black.
+    function triggerSpecialArtifactEnding() {
+      if (specialArtifactEnding) return;
+      specialArtifactEnding = true;
+      keys.clear();
+      player.velocity.set(0, 0, 0);
+      specialEndingCameraPosition.copy(camera.position);
+      specialEndingCameraQuaternion.copy(camera.quaternion);
+      specialWhiteout.classList.add('active');
+      setTimeout(() => window.close(), 10000);
+    }
+
+    // FUNCTION: evadeSpecialArtifact — fades the artifact and respawns it elsewhere after a fast approach.
+    function evadeSpecialArtifact(object) {
+      object.userData.specialEvading = true;
+      object.userData.specialFade = 1;
+      object.userData.collider.enabled = false;
+      if (object.userData.specialArtifactHalo) object.userData.specialArtifactHalo.visible = false;
     }
 
     // FUNCTION: collide — resolves player contact with islands, shapes, and interactive objects.
@@ -1792,8 +2066,18 @@
           collisionVelocity.copy(player.velocity);
           const hit = resolveShapeCollision(collider, info, world);
           if (hit) {
-            if (info.wireframe) activateBlurFromDisappearingObject();
-            else deactivateBlurFromSolidObject();
+            collapseShapeAudio(collider);
+            if (info.specialArtifact) {
+              activateBlurFromDisappearingObject();
+              const approachSpeed = Math.max(0, -collisionVelocity.dot(collisionNormal));
+              if (approachSpeed > RARE_ARTIFACT_MAX_APPROACH_SPEED) {
+                evadeSpecialArtifact(collider);
+                continue;
+              }
+              info.enabled = false;
+              triggerSpecialArtifactEnding();
+              continue;
+            }
             info.enabled = false;
             collider.userData.fading = true;
             collider.userData.fade = 1;
@@ -1841,8 +2125,13 @@
       // distant light field never runs out as the world streams onward.
       const atmosphereCenter = freeCameraEnabled ? freeCameraPosition : player.position;
       nebulaField.position.copy(atmosphereCenter);
+      // Let the distant nebulae drift across the background without moving
+      // the playable world or changing the camera-relative atmosphere shell.
+      nebulaField.rotation.y += dt * .0025;
+      nebulaField.rotation.x = Math.sin(elapsed * .035) * .018;
       particleField.material.uniforms.uTime.value = elapsed;
       particleField.material.uniforms.uBlurEnabled.value = focusBlurEnabled ? 1 : 0;
+      particleField.material.uniforms.uStationary.value = player.velocity.lengthSq() < .04 ? 1 : 0;
       updateBlurMarkerVisibility();
       ribbonField.position.copy(atmosphereCenter);
       ribbonField.userData.ribbonTime += dt;
@@ -1851,10 +2140,11 @@
         ribbon.rotation.z = Math.sin(ribbonField.userData.ribbonTime * ribbon.userData.speed * 28 + ribbon.userData.phase) * .08;
         ribbon.position.y = Math.sin(ribbonField.userData.ribbonTime * ribbon.userData.speed * 18 + ribbon.userData.phase) * 12;
       }
-      const playerInputEnabled = !freeCameraEnabled;
+      const playerInputEnabled = !freeCameraEnabled && !specialArtifactEnding;
       const forwardInput = playerInputEnabled ? (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0) : 0;
       const sidewaysInput = playerInputEnabled ? (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0) : 0;
-      const flightMode = playerInputEnabled && !player.gravitationalIsland && (keys.has('ShiftLeft') || keys.has('ShiftRight'));
+      const flightMode = playerInputEnabled && !player.gravitationalIsland;
+      const brakeActive = keys.has('ShiftLeft') || keys.has('ShiftRight');
       const verticalInput = flightMode
         ? (keys.has('Space') ? 1 : 0) - (keys.has('ControlLeft') || keys.has('ControlRight') ? 1 : 0)
         : 0;
@@ -1867,12 +2157,26 @@
       const input = temp.copy(cameraInputForward).multiplyScalar(forwardInput).addScaledVector(cameraInputRight, sidewaysInput);
       if (flightMode) input.addScaledVector(UP, verticalInput);
       const hasInput = input.lengthSq() > 0;
-      if (flightMode) {
+      if (specialArtifactEnding) {
+        player.velocity.set(0, 0, 0);
+        player.grounded = false;
+      } else if (flightMode) {
         jumpQueued = false;
         if (hasInput) input.normalize();
+        if (hasInput && player.velocity.lengthSq() > .01) {
+          // Counter-steer only the lateral component of momentum. This makes
+          // turns tighter without adding drag when the player flies straight.
+          const forwardSpeed = player.velocity.dot(input);
+          const lateralVelocity = temp2.copy(player.velocity).addScaledVector(input, -forwardSpeed);
+          const lateralSpeed = lateralVelocity.length();
+          if (lateralSpeed > .001) {
+            const counterStep = Math.min(lateralSpeed, FLIGHT_STEERING_ACCELERATION * dt);
+            player.velocity.addScaledVector(lateralVelocity, -counterStep / lateralSpeed);
+          }
+        }
         player.velocity.addScaledVector(input, FLIGHT_ACCELERATION * dt);
         if (player.velocity.length() > FLIGHT_MAX_SPEED) player.velocity.setLength(FLIGHT_MAX_SPEED);
-        player.velocity.multiplyScalar(Math.exp(-FLIGHT_DRAG * dt));
+        if (brakeActive) player.velocity.multiplyScalar(Math.exp(-BRAKE_DRAG * dt));
         player.grounded = false;
       } else {
         const movementUp = player.gravitationalIsland ? player.gravityUp : UP;
@@ -1905,17 +2209,50 @@
         if (tangentVelocity.length() > maxSpeed) tangentVelocity.setLength(maxSpeed);
         const damping = Math.exp(-(player.grounded ? GROUND_FRICTION : AIR_DRAG) * dt);
         tangentVelocity.multiplyScalar(damping);
+        if (brakeActive) tangentVelocity.multiplyScalar(Math.exp(-BRAKE_DRAG * dt));
         player.velocity.copy(tangentVelocity).addScaledVector(movementUp, normalVelocity);
 
         player.velocity.addScaledVector(player.gravity, dt);
       }
       player.position.addScaledVector(player.velocity, dt);
-      rebaseVerticalWorld();
+      rebaseWorld();
       updateBoundaryEffects(dt);
       collide(dt);
       marble.position.copy(player.position);
-      updateFlightTrail(dt, flightMode);
+      updateFlightTrail(dt, flightMode, freeCameraEnabled);
       for (const object of objects) {
+        if (object.userData.specialEvading) {
+          object.userData.specialFade = Math.max(0, object.userData.specialFade - dt * 2.4);
+          object.material.opacity = object.userData.specialFade;
+          if (object.userData.specialFade <= 0) {
+            object.position.set(
+              (Math.random() * 2 - 1) * WORLD_REBASE_LIMIT,
+              WORLD_BOTTOM + WORLD_SPAWN_MARGIN + Math.random() * (WORLD_TOP - WORLD_BOTTOM - WORLD_SPAWN_MARGIN * 2),
+              (Math.random() * 2 - 1) * WORLD_REBASE_LIMIT
+            );
+            object.userData.baseY = object.position.y;
+            object.userData.specialEvading = false;
+            object.userData.collider.enabled = true;
+            object.material.opacity = 1;
+          }
+          continue;
+        }
+        if (object.userData.specialArtifactHalo) {
+          const halo = object.userData.specialArtifactHalo;
+          const haloVisible = Boolean(player.gravitationalIsland) && !specialArtifactEnding;
+          halo.visible = haloVisible;
+          if (haloVisible) {
+            const pulse = 1 + Math.sin(elapsed * 2.4) * .14;
+            halo.scale.setScalar(pulse);
+            halo.rotation.y += dt * .7;
+            halo.rotation.z -= dt * .45;
+            const haloOpacity = .58 + Math.sin(elapsed * 3.1) * .18;
+            for (const ring of halo.children) {
+              if (ring.material.opacity !== undefined && ring.material.map !== softGlowTexture) ring.material.opacity = haloOpacity;
+              if (ring.material.map === softGlowTexture) ring.material.opacity = .72 + Math.sin(elapsed * 3.1) * .2;
+            }
+          }
+        }
         if (object.userData.dynamic) object.rotation.z += dt * object.userData.spin;
         else {
           object.rotation.x += dt * object.userData.spin;
@@ -1945,6 +2282,7 @@
         object.userData.ttl -= dt;
         if (object.userData.ttl <= 0 || object.userData.fade <= 0) removeDynamicObject(object);
       }
+      updateShapeAudio(dt);
       updateIslandGlows(dt);
       updateCamera(dt);
       updateAutonomousMarbles(dt);
@@ -2063,6 +2401,12 @@
 
     // FUNCTION: updateCamera — applies orbit, gravity orientation, first-person, and free-camera poses.
     function updateCamera(dt) {
+      if (specialArtifactEnding) {
+        camera.position.copy(specialEndingCameraPosition);
+        camera.quaternion.copy(specialEndingCameraQuaternion);
+        marble.visible = false;
+        return;
+      }
       if (freeCameraEnabled) {
         cameraExitBlend = 0;
         updateFreeCamera(dt);
@@ -2135,6 +2479,7 @@
     // ========================================================================
     streamIslands();
     streamShapes();
+    setTimeout(() => document.querySelector('#world-intro-fade').classList.add('complete'), 3500);
     // FUNCTION: animate — schedules frames, advances simulation time, and renders the composer.
     function animate() {
       requestAnimationFrame(animate);

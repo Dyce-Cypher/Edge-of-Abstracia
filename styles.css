@@ -42,7 +42,35 @@ canvas { display: block; width: 100%; height: 100%; }
   transition: opacity .25s ease;
 }
 
+#special-whiteout {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+  background: rgba(0, 0, 0, .88);
+  opacity: 0;
+  backdrop-filter: blur(2.5px) saturate(.45);
+  -webkit-backdrop-filter: blur(2.5px) saturate(.45);
+  transition: opacity 10s ease-in;
+}
+
+#special-whiteout.active { opacity: 1; }
+
+#world-intro-fade {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  pointer-events: none;
+  background: #03040a;
+  opacity: 1;
+  transition: opacity 2.4s ease-out;
+}
+
+#world-intro-fade.complete { opacity: 0; }
+
 #hud { position: fixed; inset: 0; z-index: 2; pointer-events: none; }
+.help { transition: opacity .8s ease; }
+.help.hidden { opacity: 0; }
 .help { position: absolute; left: 28px; bottom: 24px; color: rgba(255, 255, 255, .68); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; }
 #debug-readout { position: absolute; left: 28px; top: 24px; margin: 0; color: rgba(255, 255, 255, .78); font: 11px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: .04em; white-space: pre; text-shadow: 0 1px 8px rgba(0, 0, 0, .8); }
 

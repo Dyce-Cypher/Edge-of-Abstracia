@@ -16,11 +16,8 @@ export function createDebugSystem(options) {
     marble,
     colliders,
     chunks,
-    afterimagePool,
     debugReadout,
     viewDistance,
-    streamBound,
-    afterimagePoolSize,
     viewConeEdges,
     getState
   } = options;
@@ -162,46 +159,31 @@ export function createDebugSystem(options) {
   function updateDebugReadout(dt) {
     if (!debugMode || !debugReadoutElement) return;
     const state = getState();
-    const { camera, cameraDistance, freeCameraEnabled, cameraCollisionHit, islandGlowEnabled, focusBlurEnabled, fogEnabled, fullbrightEnabled, spawnPosition, keys } = state;
-    const horizontalSpeed = Math.hypot(player.velocity.x, player.velocity.z);
+    const { camera, cameraDistance, freeCameraEnabled, cameraCollisionHit, islandGlowEnabled, focusBlurEnabled, fogEnabled, fullbrightEnabled, spawnPosition } = state;
     const distanceFromSpawn = player.position.distanceTo(spawnPosition);
-    const flightMode = !freeCameraEnabled && (keys.has('ShiftLeft') || keys.has('ShiftRight'));
-    const afterimageCount = afterimagePool.reduce((count, sphere) => count + (sphere.visible ? 1 : 0), 0);
     const shapeCount = colliders.reduce((count, collider) => count + (collider.userData.collider.type === 'shape' && collider.userData.collider.enabled !== false ? 1 : 0), 0);
-    const gravityRadius = player.gravitationalIsland ? player.gravitationalIsland.userData.collider.gravityRadius : 0;
-    const islandType = player.gravitationalIsland?.userData.collider.islandType?.toUpperCase() || 'NONE';
     debugReadoutElement.textContent = [
       'DEBUG / LIVE PHYSICS',
       `SPEED       ${player.velocity.length().toFixed(1)} u/s`,
-      `HORIZONTAL  ${horizontalSpeed.toFixed(1)} u/s`,
-      `VERTICAL    ${player.velocity.y.toFixed(1)} u/s`,
-      `HEIGHT      ${player.position.y.toFixed(1)}`,
       `FROM SPAWN  ${distanceFromSpawn.toFixed(1)}`,
       `POSITION X  ${player.position.x.toFixed(1)}`,
       `POSITION Y  ${player.position.y.toFixed(1)}`,
       `POSITION Z  ${player.position.z.toFixed(1)}`,
-      `FLIGHT      ${flightMode ? 'ON' : 'OFF'}`,
-      `FREE CAM    ${freeCameraEnabled ? 'ON' : 'OFF'} (C)`,
       `GROUNDED    ${player.grounded ? 'YES' : 'NO'}`,
-      `DRIVE       ${player.driveTime.toFixed(2)} s`,
-      `ISLAND GLOW ${islandGlowEnabled ? 'ON' : 'OFF'} (L)`,
       `GRAVITY     ${player.gravitationalIsland ? 'ISLAND FIELD' : 'FREE SPACE'}`,
-      `ISLAND TYPE ${islandType}`,
       `GRAVITY ACC ${player.gravity.length().toFixed(1)} u/s2`,
-      `FIELD RAD   ${gravityRadius.toFixed(1)} u`,
-      `VIEW FOV    ${camera.fov.toFixed(0)} deg / ${camera.aspect.toFixed(2)} ar`,
-      `VIEW RANGE  ${viewDistance.toFixed(0)} u`,
-      `CONE BOUND  ${streamBound.toFixed(0)} u`,
       `CONE MODE   ${freeCameraEnabled ? 'FROZEN' : 'LIVE'}`,
       `CAM COLLIDE ${freeCameraEnabled ? 'OFF' : cameraCollisionHit ? 'HIT' : 'CLEAR'}`,
       `ZOOM        ${cameraDistance.toFixed(1)} u`,
+      '- TOGGLES -',
+      `FREE CAM    ${freeCameraEnabled ? 'ON' : 'OFF'} (C)`,
+      `ISLAND GLOW ${islandGlowEnabled ? 'ON' : 'OFF'} (L)`,
       `GBLUR       ${focusBlurEnabled ? 'ON' : 'OFF'} (G)`,
       `FOG         ${fogEnabled ? 'ON' : 'OFF'} (F)`,
       `FULLBRIGHT  ${fullbrightEnabled ? 'ON' : 'OFF'} (B)`,
       `CHUNKS      ${chunks.size}`,
       `COLLIDERS   ${colliders.length}`,
       `SHAPES      ${shapeCount}`,
-      `AFTERIMAGE  ${afterimageCount} / ${afterimagePoolSize}`,
       `FPS         ${(dt > 0 ? 1 / dt : 0).toFixed(0)}`
     ].join('\n');
   }
